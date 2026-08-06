@@ -1,0 +1,9 @@
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# H_GS1 regenerable market data (deterministic from --seed, do not version)
+data/*.csv.gz
