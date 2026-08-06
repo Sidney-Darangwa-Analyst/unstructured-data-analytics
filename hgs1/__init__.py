@@ -11,6 +11,9 @@ Modules
 ``engine``      Bar-by-bar state machine handling trailing stops and time stops.
 ``metrics``     Performance analytics, including the churn-rate diagnostic.
 ``frontier``    Holding-period viability maths: cost vs. available price travel.
+``strategies``  Library of entry-edge hypotheses plus a random-entry null control.
+``statistics``  Selection-bias correction: PSR, deflated Sharpe, trial counting.
+``research``    Multi-strategy protocol: screen, null, in/out-of-sample, deflate.
 ``selftest``    Invariant checks for the indicators and the execution engine.
 
 Quick start
@@ -38,6 +41,9 @@ from .frontier import (
     trades_to_distinguish,
 )
 from .metrics import PerformanceAnalytics
+from .research import ResearchHarness, ResearchReport
+from .statistics import SharpeMoments, deflated_sharpe_ratio, expected_max_sharpe
+from .strategies import Strategy, default_library
 
 __all__ = [
     "PRESETS",
@@ -49,12 +55,19 @@ __all__ = [
     "FeatureSet",
     "HGS1Backtester",
     "PerformanceAnalytics",
+    "ResearchHarness",
+    "ResearchReport",
+    "SharpeMoments",
+    "Strategy",
     "StrategyConfig",
     "SyntheticDataParams",
     "Trade",
     "bracket_report",
     "breakeven_win_rate",
     "comparison_table",
+    "default_library",
+    "deflated_sharpe_ratio",
+    "expected_max_sharpe",
     "frontier_report",
     "generate_synthetic_m1",
     "get_preset",

@@ -145,6 +145,50 @@ For a driftless Brownian path `E[range] = 1.5958·σ`, so using ATR directly as 
 overstates available movement by ~60% and makes every horizon look more
 tradeable than it is. `sigma_from_atr()` does the division.
 
+## Multi-strategy research protocol (`research.py`, `strategies.py`, `statistics.py`)
+
+```bash
+python run_hgs1_backtest.py --research --broker exness-zero --bars 60000
+```
+
+Twelve entry hypotheses across five families (trend, reversion, volatility,
+seasonal, control) share **one exit engine** — ATR stop, activation-gated trail,
+time stop, session flat. That is deliberate: if each candidate brought its own
+risk model you could not tell an entry edge from lucky stop placement.
+
+The protocol runs in five steps, and is built so that "nothing here beats noise"
+is a first-class outcome rather than a failure mode:
+
+1. **Cost pre-screen.** Each strategy's measured holding period is compared
+   against the price travel available over that period. Anything whose cost eats
+   >50% of available travel is rejected structurally, before its P&L is discussed.
+2. **Null control.** `RandomEntry` fires at a matched frequency through the
+   identical exit engine and costs, across many seeds. Its **p95** is the bar. A
+   candidate below it has no entry edge — it inherited whatever the trailing stop
+   and session filter were going to do anyway. This is the most important entry
+   in `strategies.py` and the one most research programs omit.
+3. **Select in-sample only**, with an embargo between partitions (the M5 EMA200
+   spans 1,000 M1 bars, so adjacent partitions share indicator state).
+4. **Confirm out-of-sample**, scored once. Sharpe retention below ~50% is the
+   signature of an in-sample fit.
+5. **Deflate.** The best of `N` searches is inflated by a knowable amount.
+
+### Why step 5 is the one that matters
+
+With 12 candidates whose Sharpes have cross-sectional s.d. `σ`, the expected
+maximum under the null is `σ·[(1−γ)·Z⁻¹(1−1/N) + γ·Z⁻¹(1−1/(N·e))]`. A winner
+that posts less than that has *underperformed pure noise*. The Deflated Sharpe
+Ratio (Bailey & López de Prado 2014) evaluates the winner against that bar,
+correcting for sample length and for skew/kurtosis — which matters because
+stop-loss strategies produce exactly the negatively-skewed, fat-tailed profile
+for which the Gaussian Sharpe t-test overstates significance.
+
+`n_trials` must count **every variant ever evaluated**, including parameters
+discarded along the way — not just the rows left in the final table.
+Under-counting trials is the standard way this correction gets quietly defeated.
+`effective_number_of_trials()` applies a correlation haircut so that twelve
+disguised moving-average crossovers don't count as twelve independent tests.
+
 ## Before any of this means anything
 
 The synthetic generator produces bars with the *properties* H_GS1 interacts with

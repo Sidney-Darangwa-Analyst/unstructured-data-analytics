@@ -454,6 +454,143 @@ def check_empty_and_degenerate_inputs() -> None:
     _check(isinstance(result.report(), str), "report() failed on an empty blotter")
 
 
+
+
+# --------------------------------------------------------------------------- #
+# 4. Research statistics and the strategy library
+# --------------------------------------------------------------------------- #
+def check_selection_statistics() -> None:
+    """Selection-bias machinery must satisfy its own identities."""
+    from .statistics import (
+        SharpeMoments,
+        benjamini_hochberg,
+        bonferroni_threshold,
+        deflated_sharpe_ratio,
+        effective_number_of_trials,
+        expected_max_sharpe,
+        holdout_split,
+        norm_cdf,
+        norm_ppf,
+        probabilistic_sharpe_ratio,
+        walk_forward_splits,
+    )
+
+    # Normal helpers must invert each other.
+    for p in (0.01, 0.25, 0.5, 0.75, 0.99):
+        _check(abs(norm_cdf(norm_ppf(p)) - p) < 1e-6, f"norm_cdf/norm_ppf disagree at {p}")
+
+    # More trials must raise the bar a worthless winner is expected to clear.
+    bars = [expected_max_sharpe(0.5, n) for n in (2, 5, 20, 100, 1000)]
+    _check(all(b < a for b, a in zip(bars, bars[1:])), "E[max Sharpe] must grow with N")
+    _check(expected_max_sharpe(0.5, 1) == 0.0, "a single trial implies no selection bias")
+    _check(expected_max_sharpe(0.0, 50) == 0.0, "zero dispersion implies no selection bias")
+
+    # Deflating against a positive bar can only lower the probability.
+    rng = np.random.default_rng(0)
+    moments = SharpeMoments.from_returns(rng.normal(12.0, 100.0, 800))
+    psr = probabilistic_sharpe_ratio(moments, 0.0)
+    dsr = deflated_sharpe_ratio(moments, sharpe_stdev=0.4, n_trials=25)
+    _check(0.0 <= dsr <= psr <= 1.0, "DSR must be a probability no greater than PSR")
+
+    # A pure-noise winner must not survive its own selection.
+    noise = SharpeMoments.from_returns(rng.normal(0.0, 100.0, 500))
+    _check(
+        deflated_sharpe_ratio(noise, sharpe_stdev=0.5, n_trials=50) < 0.95,
+        "a zero-mean strategy must not pass the deflated Sharpe test",
+    )
+
+    # Effective trial count: independent -> N, perfectly correlated -> 1.
+    _check(
+        abs(effective_number_of_trials(np.eye(10)) - 10.0) < 1e-9,
+        "independent trials should count as N",
+    )
+    _check(
+        abs(effective_number_of_trials(np.ones((10, 10))) - 1.0) < 1e-6,
+        "perfectly correlated trials should count as one",
+    )
+
+    # Multiple-testing helpers.
+    _check(abs(bonferroni_threshold(0.05, 10) - 0.005) < 1e-12, "Bonferroni threshold wrong")
+    _check(
+        not any(benjamini_hochberg([0.6, 0.7, 0.8, 0.9], 0.05)),
+        "BH must reject nothing when every p-value is large",
+    )
+    _check(
+        all(benjamini_hochberg([1e-9, 2e-9], 0.05)),
+        "BH must reject when every p-value is tiny",
+    )
+
+    # Splits must be chronological and non-overlapping.
+    s = holdout_split(1000, 0.6)
+    _check(s.train_end == s.test_start == 600, "holdout split is misaligned")
+    for fold in walk_forward_splits(10_000, n_folds=4, embargo=100):
+        _check(fold.train_end <= fold.test_start, f"{fold.name}: train overlaps test")
+        _check(
+            fold.test_start - fold.train_end >= 100,
+            f"{fold.name}: embargo was not applied",
+        )
+
+
+def check_strategy_library() -> None:
+    """Every strategy must respect the engine's contract."""
+    from .strategies import default_library
+
+    cfg = StrategyConfig()
+    m1 = generate_synthetic_m1(n_bars=8_000, seed=21)
+
+    seen_names = set()
+    for strategy in default_library():
+        _check(strategy.name not in seen_names, f"duplicate strategy name {strategy.name!r}")
+        seen_names.add(strategy.name)
+        _check(bool(strategy.hypothesis), f"{strategy.name}: no stated hypothesis")
+
+        f = FeatureEngine(cfg).build(m1, strategy).m1
+        tag = strategy.name
+
+        # No bar may fire both ways, and the conflict flag must be honest.
+        _check(
+            not bool((f["long_signal"] & f["short_signal"]).any()),
+            f"{tag}: fired long and short on the same bar",
+        )
+        # Signals may only appear where trading is structurally permitted.
+        fires = f["long_signal"] | f["short_signal"]
+        _check(
+            not bool((fires & ~f["tradable"]).any()),
+            f"{tag}: signalled on a bar outside the session or during ATR warm-up",
+        )
+        _check(
+            not bool((fires & ~f["in_session"]).any()),
+            f"{tag}: signalled outside 12:00-17:00 UTC",
+        )
+
+    # The null control must actually vary with its seed, or it is not a null.
+    from .strategies import RandomEntry
+
+    a = FeatureEngine(cfg).build(m1, RandomEntry(seed=1)).m1["long_signal"].sum()
+    b = FeatureEngine(cfg).build(m1, RandomEntry(seed=2)).m1["long_signal"].sum()
+    c = FeatureEngine(cfg).build(m1, RandomEntry(seed=1)).m1["long_signal"].sum()
+    _check(a == c, "RandomEntry is not reproducible for a fixed seed")
+    _check(a != b, "RandomEntry does not vary across seeds")
+
+
+def check_pluggable_signals_preserve_engine() -> None:
+    """Passing the H_GS1 strategy explicitly must reproduce the default exactly."""
+    from .strategies import DonchianTrendRegime
+
+    m1 = generate_synthetic_m1(n_bars=12_000, seed=7)
+    default = HGS1Backtester(BacktestConfig()).run(m1)
+    explicit = HGS1Backtester(BacktestConfig(), signal_strategy=DonchianTrendRegime()).run(m1)
+    _check(
+        len(default.trades) == len(explicit.trades),
+        "the pluggable H_GS1 strategy produced a different trade count",
+    )
+    _check(
+        abs(sum(t.net_pnl for t in default.trades)
+            - sum(t.net_pnl for t in explicit.trades)) < 1e-9,
+        "the pluggable H_GS1 strategy produced different P&L",
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Runner
 # --------------------------------------------------------------------------- #
@@ -467,6 +604,9 @@ CHECKS = (
     check_friction_is_the_only_difference,
     check_frontier_maths,
     check_broker_presets,
+    check_selection_statistics,
+    check_strategy_library,
+    check_pluggable_signals_preserve_engine,
     check_empty_and_degenerate_inputs,
 )
 

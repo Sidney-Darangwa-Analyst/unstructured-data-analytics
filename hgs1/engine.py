@@ -144,10 +144,18 @@ class HGS1Backtester:
         print(result.trades.head())
     """
 
-    def __init__(self, config: Optional[BacktestConfig] = None) -> None:
+    def __init__(
+        self,
+        config: Optional[BacktestConfig] = None,
+        signal_strategy: object | None = None,
+    ) -> None:
         self.config = config or BacktestConfig()
         self.strategy: StrategyConfig = self.config.strategy
         self.costs: CostModel = self.config.costs
+        # Optional pluggable entry-signal provider. None means the H_GS1
+        # specification triggers. The exit engine is identical either way, so
+        # comparisons across providers isolate the entry edge.
+        self.signal_strategy = signal_strategy
         self.features: Optional[FeatureSet] = None
         self.trades: List[Trade] = []
 
@@ -156,7 +164,7 @@ class HGS1Backtester:
     # ------------------------------------------------------------------ #
     def run(self, m1: pd.DataFrame) -> "BacktestResult":
         """Build features, walk the bars, and return trades + equity curve."""
-        self.features = FeatureEngine(self.strategy).build(m1)
+        self.features = FeatureEngine(self.strategy).build(m1, self.signal_strategy)
         self.trades = self._walk(self.features.m1)
         return BacktestResult(
             config=self.config,

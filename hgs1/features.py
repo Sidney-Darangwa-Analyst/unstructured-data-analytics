@@ -78,8 +78,16 @@ class FeatureEngine:
     # ------------------------------------------------------------------ #
     # Public API
     # ------------------------------------------------------------------ #
-    def build(self, m1: pd.DataFrame) -> FeatureSet:
-        """Return M1 features (indicators, regime, triggers) and the M5 frame."""
+    def build(self, m1: pd.DataFrame, strategy: object | None = None) -> FeatureSet:
+        """Return M1 features (indicators, regime, triggers) and the M5 frame.
+
+        ``strategy`` is an optional entry-signal provider exposing
+        ``signals(features, config) -> (long, short)``. When omitted the H_GS1
+        specification triggers are used. Swapping only the entry signal while
+        holding the exit engine fixed is what makes different edge families
+        comparable: any difference in the result is attributable to entry
+        timing rather than to a different risk model.
+        """
         m1 = self._validate(m1)
         m5 = self.resample_to_m5(m1)
         m5 = self._add_m5_regime(m5)
@@ -88,7 +96,8 @@ class FeatureEngine:
         features = self._add_m1_indicators(features)
         features = self._join_m5_regime(features, m5)
         features = self._add_session_flag(features)
-        features = self._add_entry_signals(features)
+        features = self._add_tradable_flag(features)
+        features = self._apply_signals(features, strategy)
         return FeatureSet(m1=features, m5=m5)
 
     # ------------------------------------------------------------------ #
@@ -196,41 +205,60 @@ class FeatureEngine:
         out["in_session"] = (hours >= cfg.session_start_utc) & (hours < cfg.session_end_utc)
         return out
 
-    def _add_entry_signals(self, m1: pd.DataFrame) -> pd.DataFrame:
-        """Combine regime gate, breakout and volume expansion into entry flags."""
-        cfg = self.config
+    @staticmethod
+    def _add_tradable_flag(m1: pd.DataFrame) -> pd.DataFrame:
+        """Bars on which a position may be opened at all, regardless of signal.
+
+        ATR must be available and strictly positive: without it, stop placement
+        is undefined and the position is unsizeable. This gate is common to
+        every strategy so that none of them can quietly trade during warm-up.
+        """
         out = m1.copy()
-
-        breakout_up = out["close"] > out["donchian_upper"]
-        breakout_dn = out["close"] < out["donchian_lower"]
-        volume_ok = out["volume"] > out["volume_threshold"]
-
-        # ATR must be available and strictly positive, otherwise stop placement
-        # is undefined and the trade is unsizeable.
-        atr_ok = (
-            out["atr_stop"].notna()
+        out["tradable"] = (
+            out["in_session"]
+            & out["atr_stop"].notna()
             & out["atr_trail"].notna()
             & (out["atr_stop"] > 0)
             & (out["atr_trail"] > 0)
         )
-        tradable = out["in_session"] & volume_ok & atr_ok
-
-        out["long_signal"] = (
-            tradable & out["regime_long"] & breakout_up.fillna(False)
-        ) if cfg.allow_longs else pd.Series(False, index=out.index)
-        out["short_signal"] = (
-            tradable & out["regime_short"] & breakout_dn.fillna(False)
-        ) if cfg.allow_shorts else pd.Series(False, index=out.index)
-
-        out["long_signal"] = out["long_signal"].fillna(False).astype(bool)
-        out["short_signal"] = out["short_signal"].fillna(False).astype(bool)
-
-        # A bar cannot trigger both directions: the regime gate is mutually
-        # exclusive, but assert it rather than assume it.
-        both = out["long_signal"] & out["short_signal"]
-        if bool(both.any()):  # pragma: no cover - defensive
-            raise AssertionError("long and short signals fired on the same bar")
         return out
+
+    def _apply_signals(self, m1: pd.DataFrame, strategy: object | None) -> pd.DataFrame:
+        """Attach entry flags from a strategy, or the H_GS1 default."""
+        cfg = self.config
+        out = m1.copy()
+
+        if strategy is None:
+            raw_long, raw_short = self._hgs1_signals(out)
+        else:
+            raw_long, raw_short = strategy.signals(out, cfg)  # type: ignore[attr-defined]
+
+        raw_long = raw_long.reindex(out.index).fillna(False).astype(bool)
+        raw_short = raw_short.reindex(out.index).fillna(False).astype(bool)
+
+        if not cfg.allow_longs:
+            raw_long = pd.Series(False, index=out.index)
+        if not cfg.allow_shorts:
+            raw_short = pd.Series(False, index=out.index)
+
+        # A bar cannot open in both directions. Rather than silently preferring
+        # one, drop the bar: a strategy firing both ways is a bug in the
+        # strategy, and masking it would flatter the result.
+        conflict = raw_long & raw_short
+        out["long_signal"] = (out["tradable"] & raw_long & ~conflict).to_numpy()
+        out["short_signal"] = (out["tradable"] & raw_short & ~conflict).to_numpy()
+        out["signal_conflicts"] = conflict.to_numpy()
+        return out
+
+    def _hgs1_signals(self, out: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+        """The H_GS1 specification trigger: regime gate + breakout + volume."""
+        breakout_up = (out["close"] > out["donchian_upper"]).fillna(False)
+        breakout_dn = (out["close"] < out["donchian_lower"]).fillna(False)
+        volume_ok = (out["volume"] > out["volume_threshold"]).fillna(False)
+        return (
+            out["regime_long"] & breakout_up & volume_ok,
+            out["regime_short"] & breakout_dn & volume_ok,
+        )
 
     # ------------------------------------------------------------------ #
     # Validation

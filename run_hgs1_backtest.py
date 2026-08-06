@@ -100,6 +100,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="print the holding-period viability frontier and exit",
     )
     analysis.add_argument(
+        "--research",
+        action="store_true",
+        help="run the full multi-strategy research protocol (screen, null control, "
+             "in/out-of-sample split, selection-bias deflation)",
+    )
+    analysis.add_argument(
+        "--train-fraction", type=float, default=0.6,
+        help="fraction of the sample used for strategy selection",
+    )
+    analysis.add_argument(
+        "--control-seeds", type=int, default=40,
+        help="random-entry runs used to build the null distribution",
+    )
+    analysis.add_argument(
         "--frontier-atr",
         type=float,
         default=0.80,
@@ -260,6 +274,28 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     m1 = load_data(args)
     config = build_config(args)
+
+    if args.research:
+        from hgs1.research import ResearchHarness
+
+        broker = get_preset(args.broker) if args.broker else get_preset("exness-zero")
+        harness = ResearchHarness(config=config, broker=broker)
+        report = harness.run_protocol(
+            m1,
+            train_fraction=args.train_fraction,
+            n_control_seeds=args.control_seeds,
+            atr_for_screen=args.frontier_atr,
+        )
+        print()
+        print(report.render())
+        if args.export_dir:
+            os.makedirs(args.export_dir, exist_ok=True)
+            report.in_sample_frame().to_csv(
+                os.path.join(args.export_dir, "research_in_sample.csv"), index=False)
+            report.out_of_sample_frame().to_csv(
+                os.path.join(args.export_dir, "research_out_of_sample.csv"), index=False)
+            print(f"\nWrote research CSVs to {args.export_dir}")
+        return 0
 
     print("\nRunning H_GS1 backtest ...")
     result = HGS1Backtester(config).run(m1)
