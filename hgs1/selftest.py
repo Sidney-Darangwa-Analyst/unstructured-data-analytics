@@ -1,0 +1,373 @@
+"""
+Invariant checks for the H_GS1 engine.
+
+These are not unit tests of "did the strategy make money" — they are assertions
+that the machinery does what the specification says, so that a P&L number means
+something. Run with ``python -m hgs1.selftest`` or via
+``python run_hgs1_backtest.py --selftest``.
+
+The checks fall into three groups:
+
+1. **Indicator correctness** — the C-speed ``ewm`` implementations must match a
+   literal transcription of the textbook recursion.
+2. **Lookahead safety** — the M5 regime value attached to an M1 bar must be
+   derivable from M1 bars that had already closed.
+3. **Execution integrity** — stops ratchet one way only, exits respect the
+   session and the time stop, and friction is charged exactly once per trade.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from .config import BacktestConfig, StrategyConfig
+from .data import generate_synthetic_m1
+from .engine import EXIT_EOD, EXIT_SESSION, EXIT_STOP, EXIT_TIME, EXIT_TRAIL, HGS1Backtester, LONG
+from .features import FeatureEngine
+from .indicators import atr, ema, rma, true_range
+
+TOL = 1e-9
+
+
+class SelfTestError(AssertionError):
+    """Raised when an engine invariant is violated."""
+
+
+def _check(condition: bool, message: str) -> None:
+    if not condition:
+        raise SelfTestError(message)
+
+
+# --------------------------------------------------------------------------- #
+# 1. Indicators
+# --------------------------------------------------------------------------- #
+def check_ema_matches_recursion(n: int = 500, period: int = 21, seed: int = 1) -> None:
+    """``ema()`` must equal an explicit SMA-seeded recursion, term for term."""
+    rng = np.random.default_rng(seed)
+    x = pd.Series(2400 + np.cumsum(rng.normal(0, 0.3, n)))
+
+    alpha = 2.0 / (period + 1.0)
+    expected = np.full(n, np.nan)
+    expected[period - 1] = x.iloc[:period].mean()
+    for i in range(period, n):
+        expected[i] = alpha * x.iloc[i] + (1 - alpha) * expected[i - 1]
+
+    got = ema(x, period).to_numpy()
+    _check(
+        np.allclose(got[period - 1:], expected[period - 1:], atol=TOL),
+        "ema() diverges from the SMA-seeded exponential recursion",
+    )
+    _check(np.isnan(got[: period - 1]).all(), "ema() leaked a value during warm-up")
+
+
+def check_wilder_atr_matches_recursion(n: int = 400, period: int = 14, seed: int = 2) -> None:
+    """``atr()`` must equal Wilder's ``alpha = 1/n`` recursion on the True Range."""
+    m1 = generate_synthetic_m1(n_bars=n, seed=seed)
+    tr = true_range(m1["high"], m1["low"], m1["close"]).to_numpy()
+
+    expected = np.full(n, np.nan)
+    expected[period - 1] = tr[:period].mean()
+    for i in range(period, n):
+        expected[i] = (expected[i - 1] * (period - 1) + tr[i]) / period
+
+    got = atr(m1["high"], m1["low"], m1["close"], period).to_numpy()
+    _check(
+        np.allclose(got[period - 1:], expected[period - 1:], atol=1e-8),
+        "atr() diverges from Wilder's smoothing recursion",
+    )
+    _check(np.nanmin(got) >= 0.0, "atr() produced a negative value")
+    _check(
+        np.allclose(rma(pd.Series(tr), period).to_numpy()[period - 1:],
+                    expected[period - 1:], atol=1e-8),
+        "rma() diverges from Wilder's smoothing recursion",
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 2. Lookahead safety
+# --------------------------------------------------------------------------- #
+def check_ohlc_consistency(n: int = 2_000, seed: int = 3) -> None:
+    """The synthetic generator must emit well-formed bars."""
+    m1 = generate_synthetic_m1(n_bars=n, seed=seed)
+    _check(len(m1) == n, "generator returned the wrong number of bars")
+    _check(bool((m1["high"] >= m1["low"]).all()), "found a bar with high < low")
+    _check(
+        bool((m1["high"] >= m1[["open", "close"]].max(axis=1)).all()),
+        "found a bar whose high is below its open/close",
+    )
+    _check(
+        bool((m1["low"] <= m1[["open", "close"]].min(axis=1)).all()),
+        "found a bar whose low is above its open/close",
+    )
+    _check(bool((m1["volume"] > 0).all()), "found a non-positive volume")
+    _check(m1.index.tz is not None, "generator emitted a tz-naive index")
+    _check(bool((m1.index.dayofweek < 5).all()), "generator emitted weekend bars")
+
+
+def check_no_m5_lookahead(n: int = 3_000, seed: int = 4) -> None:
+    """Every M5 regime value on an M1 bar must come from a *closed* M5 bar.
+
+    We reconstruct, for each M1 bar, the timestamp of the M5 bar it was joined
+    to, and assert that bar's *end* is at or before the M1 bar's start.
+    """
+    cfg = StrategyConfig()
+    m1 = generate_synthetic_m1(n_bars=n, seed=seed)
+    engine = FeatureEngine(cfg)
+    features = engine.build(m1)
+
+    m5 = features.m5
+    regime_long = features.m1["regime_long"].to_numpy()
+
+    # Independently recompute what each M1 bar was *allowed* to know: the last
+    # M5 bar whose window ended at or before this M1 bar's own start.
+    m5_end = m5.index + pd.Timedelta("5min")
+    allowed_idx = np.searchsorted(m5_end.to_numpy(), features.m1.index.to_numpy(), side="right") - 1
+    expected = np.where(
+        allowed_idx >= 0,
+        m5["regime_long"].to_numpy()[np.clip(allowed_idx, 0, None)],
+        False,
+    )
+    _check(
+        bool(np.array_equal(regime_long, expected.astype(bool))),
+        "M5 regime join used a bar that had not finished closing (lookahead)",
+    )
+
+
+def check_signal_inputs_are_backward_looking(n: int = 2_000, seed: int = 5) -> None:
+    """Donchian and volume baselines must exclude the bar they are compared to."""
+    cfg = StrategyConfig()
+    m1 = generate_synthetic_m1(n_bars=n, seed=seed)
+    f = FeatureEngine(cfg).build(m1).m1
+
+    k = cfg.donchian_lookback
+    manual_upper = m1["high"].rolling(k).max().shift(1)
+    _check(
+        bool(np.allclose(
+            f["donchian_upper"].to_numpy(), manual_upper.to_numpy(), equal_nan=True
+        )),
+        "donchian_upper includes the current bar",
+    )
+    v = cfg.volume_lookback
+    manual_vol = m1["volume"].rolling(v).mean().shift(1)
+    _check(
+        bool(np.allclose(f["volume_avg"].to_numpy(), manual_vol.to_numpy(), equal_nan=True)),
+        "volume_avg includes the current bar",
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 3. Execution integrity
+# --------------------------------------------------------------------------- #
+def check_engine_invariants(n: int = 10_000, seed: int = 7) -> None:
+    """Walk a full backtest and assert every structural property of a trade."""
+    config = BacktestConfig()
+    cfg = config.strategy
+    m1 = generate_synthetic_m1(n_bars=n, seed=seed)
+    result = HGS1Backtester(config).run(m1)
+
+    f = result.features.m1
+    opens = f["open"].to_numpy()
+    highs = f["high"].to_numpy()
+    lows = f["low"].to_numpy()
+    in_session = f["in_session"].to_numpy()
+    atr_stop = f["atr_stop"].to_numpy()
+
+    _check(len(result.trades) > 0, "no trades generated — cannot validate execution")
+
+    previous_exit = -1
+    for t in result.trades:
+        tag = f"trade {t.trade_id}"
+
+        # -- ordering and overlap ---------------------------------------- #
+        _check(t.exit_bar >= t.entry_bar, f"{tag}: exits before it enters")
+        _check(t.entry_bar > previous_exit, f"{tag}: overlaps the previous trade")
+        previous_exit = t.exit_bar
+
+        # -- session containment ----------------------------------------- #
+        _check(in_session[t.entry_bar], f"{tag}: entered outside 12:00-17:00 UTC")
+        _check(in_session[t.exit_bar], f"{tag}: exited outside 12:00-17:00 UTC")
+        _check(
+            t.entry_time.date() == t.exit_time.date(),
+            f"{tag}: held a position across a day boundary",
+        )
+
+        # -- fill realism ------------------------------------------------- #
+        _check(
+            abs(t.entry_price - opens[t.entry_bar]) < 1e-9,
+            f"{tag}: entry did not fill at the bar open",
+        )
+        _check(
+            lows[t.exit_bar] - 1e-9 <= t.exit_price <= highs[t.exit_bar] + 1e-9,
+            f"{tag}: exit price {t.exit_price} lies outside the exit bar's range",
+        )
+
+        # -- stop construction -------------------------------------------- #
+        expected_atr = atr_stop[t.entry_bar - 1]
+        _check(
+            abs(t.atr_stop_at_entry - expected_atr) < 1e-9,
+            f"{tag}: sized its stop on the wrong ATR bar (lookahead)",
+        )
+        expected_stop = t.entry_price - t.direction * cfg.stop_atr_mult * expected_atr
+        _check(
+            abs(t.initial_stop - expected_stop) < 1e-6,
+            f"{tag}: initial stop is not entry -/+ {cfg.stop_atr_mult}*ATR(14)",
+        )
+        expected_activation = (
+            t.entry_price + t.direction * cfg.activation_atr_mult * expected_atr
+        )
+        _check(
+            abs(t.activation_price - expected_activation) < 1e-6,
+            f"{tag}: activation threshold is not +{cfg.activation_atr_mult}*ATR(14)",
+        )
+
+        # -- the trail only ever ratchets --------------------------------- #
+        if t.direction == LONG:
+            _check(t.final_stop >= t.initial_stop - 1e-9, f"{tag}: long stop moved down")
+        else:
+            _check(t.final_stop <= t.initial_stop + 1e-9, f"{tag}: short stop moved up")
+        if not t.trail_activated:
+            _check(
+                abs(t.final_stop - t.initial_stop) < 1e-9,
+                f"{tag}: stop moved without the trail ever arming",
+            )
+
+        # -- time stop ----------------------------------------------------- #
+        _check(
+            1 <= t.bars_held <= cfg.time_stop_bars,
+            f"{tag}: held {t.bars_held} bars, time stop is {cfg.time_stop_bars}",
+        )
+        if t.exit_reason == EXIT_TIME:
+            _check(
+                t.bars_held == cfg.time_stop_bars,
+                f"{tag}: time-stop exit at {t.bars_held} bars",
+            )
+
+        # -- exit taxonomy ------------------------------------------------- #
+        _check(
+            t.exit_reason in {EXIT_STOP, EXIT_TRAIL, EXIT_TIME, EXIT_SESSION, EXIT_EOD},
+            f"{tag}: unknown exit reason {t.exit_reason!r}",
+        )
+        if t.exit_reason == EXIT_TRAIL:
+            _check(t.trail_activated, f"{tag}: trailing-stop exit without activation")
+        if t.exit_reason == EXIT_STOP:
+            _check(not t.trail_activated, f"{tag}: hard-stop exit after activation")
+
+        # -- excursions --------------------------------------------------- #
+        _check(t.mae_price >= -1e-9, f"{tag}: negative MAE")
+        _check(t.mfe_price >= -1e-9, f"{tag}: negative MFE")
+        if t.trail_activated:
+            _check(
+                t.mfe_price >= cfg.activation_atr_mult * expected_atr - 1e-6,
+                f"{tag}: trail armed without reaching the activation excursion",
+            )
+
+        # -- P&L accounting ------------------------------------------------ #
+        expected_gross = t.direction * (t.exit_price - t.entry_price)
+        _check(
+            abs(t.gross_price_move - expected_gross) < 1e-9,
+            f"{tag}: gross price move does not match entry/exit",
+        )
+        expected_gross_usd = expected_gross * config.costs.usd_per_price_point_per_lot * t.lots
+        _check(
+            abs(t.gross_pnl - expected_gross_usd) < 1e-6,
+            f"{tag}: gross P&L does not match the point value",
+        )
+        expected_friction = config.costs.round_trip_cost_per_oz * 100.0 * t.lots
+        _check(
+            abs(t.friction - expected_friction) < 1e-6,
+            f"{tag}: friction is not $0.35/oz round trip ({t.friction} vs "
+            f"{expected_friction})",
+        )
+        _check(
+            abs(t.net_pnl - (t.gross_pnl - t.friction)) < 1e-6,
+            f"{tag}: net P&L is not gross minus friction",
+        )
+
+    # -- equity curve reconciles with the trade blotter --------------------- #
+    booked = sum(t.net_pnl for t in result.trades)
+    final = float(result.equity.iloc[-1])
+    _check(
+        abs(final - (cfg.initial_capital + booked)) < 1e-6,
+        "equity curve does not reconcile with the sum of trade P&L",
+    )
+
+
+def check_friction_is_the_only_difference(n: int = 6_000, seed: int = 11) -> None:
+    """Zeroing the cost model must change P&L by exactly the friction total."""
+    m1 = generate_synthetic_m1(n_bars=n, seed=seed)
+
+    costed = HGS1Backtester(BacktestConfig()).run(m1)
+    frictionless_config = BacktestConfig(
+        costs=type(BacktestConfig().costs)(round_trip_cost_per_oz=0.0)
+    )
+    frictionless = HGS1Backtester(frictionless_config).run(m1)
+
+    _check(
+        len(costed.trades) == len(frictionless.trades),
+        "friction changed the trade set — costs must not feed back into signals",
+    )
+    if costed.trades:
+        delta = sum(t.net_pnl for t in frictionless.trades) - sum(
+            t.net_pnl for t in costed.trades
+        )
+        expected = sum(t.friction for t in costed.trades)
+        _check(
+            abs(delta - expected) < 1e-6,
+            "removing friction did not change P&L by exactly the friction paid",
+        )
+
+
+def check_empty_and_degenerate_inputs() -> None:
+    """The engine must survive data that produces no trades at all."""
+    m1 = generate_synthetic_m1(n_bars=300, seed=13)  # too short to seed EMA200
+    result = HGS1Backtester(BacktestConfig()).run(m1)
+    _check(len(result.trades) == 0, "EMA200 warm-up did not suppress early trades")
+    metrics = result.metrics()
+    _check(metrics["total_trades"] == 0, "metrics disagree with an empty blotter")
+    _check(isinstance(result.report(), str), "report() failed on an empty blotter")
+
+
+# --------------------------------------------------------------------------- #
+# Runner
+# --------------------------------------------------------------------------- #
+CHECKS = (
+    check_ema_matches_recursion,
+    check_wilder_atr_matches_recursion,
+    check_ohlc_consistency,
+    check_no_m5_lookahead,
+    check_signal_inputs_are_backward_looking,
+    check_engine_invariants,
+    check_friction_is_the_only_difference,
+    check_empty_and_degenerate_inputs,
+)
+
+
+def run_all(verbose: bool = True) -> bool:
+    """Run every invariant check. Returns ``True`` if all pass."""
+    failures = []
+    for check in CHECKS:
+        name = check.__name__
+        try:
+            check()
+        except SelfTestError as exc:
+            failures.append((name, str(exc)))
+            if verbose:
+                print(f"  FAIL  {name}\n          {exc}")
+        else:
+            if verbose:
+                print(f"  ok    {name}")
+
+    if verbose:
+        print()
+        if failures:
+            print(f"{len(failures)} of {len(CHECKS)} checks FAILED")
+        else:
+            print(f"all {len(CHECKS)} invariant checks passed")
+    return not failures
+
+
+if __name__ == "__main__":  # pragma: no cover
+    import sys
+
+    sys.exit(0 if run_all() else 1)
