@@ -8,6 +8,8 @@ python run_hgs1_backtest.py                    # synthetic 10k bars + full repor
 python run_hgs1_backtest.py --selftest         # invariant checks only
 python run_hgs1_backtest.py --csv XAUUSD_M1.csv
 python run_hgs1_backtest.py --sweep --bars 60000
+python run_hgs1_backtest.py --frontier --broker exness-zero   # horizon viability
+python run_hgs1_backtest.py --compare-brokers  # same signals, every cost preset
 ```
 
 Requires only `pandas` and `numpy`.
@@ -17,6 +19,8 @@ Requires only `pandas` and `numpy`.
 | Module | Responsibility |
 |---|---|
 | `config.py` | `StrategyConfig` (alpha parameters) and `CostModel` (friction/contract spec), kept separate so costs can be re-run without touching signals |
+| `broker.py` | Real broker cost presets, decomposed into spread + commission + slippage |
+| `frontier.py` | Holding-period viability maths — cost vs. available price travel |
 | `data.py` | Synthetic XAUUSD M1 OHLCV generator (GARCH variance, OU drift, session vol profile) and a CSV loader |
 | `indicators.py` | SMA-seeded EMA, Wilder ATR, prior-window Donchian, rolling volume |
 | `features.py` | M1→M5 resampling, regime gate, entry triggers — the lookahead-critical layer |
@@ -92,6 +96,54 @@ Sharpe and Sortino are computed on **daily** equity returns annualised by
 scale inflates it by an order of magnitude. On a 10k-bar sample that is only ~7
 daily observations, and the report says so — treat those two numbers as
 directional until the sample is months, not days.
+
+## Broker costs (Exness XAUUSD)
+
+Published contract specs as of August 2026, normalised to `$/oz` of price so
+they compare directly against ATR and against a take-profit distance. Commission
+is quoted **per lot per side**, so a round turn is `2×` the headline number.
+
+| Preset | Spread | Commission | Slippage | **Total** |
+|---|---|---|---|---|
+| `exness-standard` | 0.250 | — | 0.040 | **0.290** |
+| `exness-raw` | 0.100 | 0.070 (`2 × $3.50/lot`) | 0.040 | **0.210** |
+| `exness-zero` | 0.020 | 0.110 (`2 × $5.50/lot`) | 0.040 | **0.170** |
+| `spec` | 0.350 | — | — | **0.350** |
+
+Spread figures are realistic overlap values, not the advertised "from 0.0"
+minimum, and the 0.02/side slippage is an assumption worth stress-testing rather
+than a measurement. Re-measure against your own account: spreads are account-,
+server- and jurisdiction-dependent and widen hard around data releases.
+
+`--compare-brokers` re-runs identical signals under each preset. Because costs
+never feed back into signal generation the trade set is constant, so the spread
+of outcomes is a clean read on cost sensitivity.
+
+## Holding-period viability (`frontier.py`)
+
+Three results that constrain any strategy at a given horizon, independent of the
+signal:
+
+1. **Volatility scales as `√t`; costs don't scale at all.** Halving the holding
+   period cuts available price travel by ~29% and cuts the toll by 0%. There is
+   a horizon below which the round trip costs more than the market moves on
+   average — `minimum_viable_horizon()` solves for it.
+2. **A symmetric bracket's required edge over a coin flip is `c / (2·TP)`.** The
+   smaller the profit target, the closer to infallible you have to be.
+3. **Asymmetric brackets buy a high win rate, not an edge.**
+   `p* = (SL + c) / (TP + SL)`. A 10:1 stop-to-target ratio needs ~97% just to
+   break even — which is exactly why such a system *looks* extraordinary in a
+   blotter while being negative-expectancy.
+
+`bracket_report()` pairs each bracket's break-even win rate with its per-trade
+Sharpe and the sample size needed to confirm it. The small-target/wide-stop
+profile is the one that looks convincing soonest and can be validated last: it
+needs thousands of trades to distinguish a real edge from a doomed one.
+
+One conversion matters and is easy to get wrong: **ATR is a range, not a sigma.**
+For a driftless Brownian path `E[range] = 1.5958·σ`, so using ATR directly as σ
+overstates available movement by ~60% and makes every horizon look more
+tradeable than it is. `sigma_from_atr()` does the division.
 
 ## Before any of this means anything
 

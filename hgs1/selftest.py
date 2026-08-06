@@ -18,6 +18,8 @@ The checks fall into three groups:
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 
@@ -318,6 +320,130 @@ def check_friction_is_the_only_difference(n: int = 6_000, seed: int = 11) -> Non
         )
 
 
+def check_frontier_maths() -> None:
+    """The viability formulas must satisfy their own algebraic identities."""
+    from .frontier import (
+        MEAN_ABS_FACTOR,
+        breakeven_win_rate,
+        expectancy,
+        minimum_viable_horizon,
+        bracket_sharpe,
+        required_edge_over_coinflip,
+        sigma_at_horizon,
+        sigma_from_atr,
+        trades_to_distinguish,
+        win_rate_for_edge,
+    )
+
+    # A break-even win rate must produce exactly zero expectancy.
+    for tp, sl, c in ((0.30, 3.00, 0.15), (1.0, 1.0, 0.20), (2.0, 0.5, 0.07)):
+        p = breakeven_win_rate(tp, sl, c)
+        _check(
+            abs(expectancy(p, tp, sl, c)) < 1e-12,
+            f"breakeven_win_rate({tp}, {sl}, {c}) does not zero the expectancy",
+        )
+
+    # Zero cost on a symmetric bracket must give exactly a coin flip.
+    _check(
+        abs(breakeven_win_rate(1.0, 1.0, 0.0) - 0.5) < 1e-12,
+        "a costless symmetric bracket should break even at exactly 50%",
+    )
+    # ... and the required edge is c/(2T).
+    _check(
+        abs(breakeven_win_rate(1.0, 1.0, 0.2) - (0.5 + required_edge_over_coinflip(1.0, 0.2)))
+        < 1e-12,
+        "required_edge_over_coinflip disagrees with breakeven_win_rate",
+    )
+    # No stop loss means no win rate is sufficient.
+    _check(
+        breakeven_win_rate(0.30, float("inf"), 0.15) == 1.0,
+        "an unbounded stop should require a 100% win rate",
+    )
+    # Break-even win rate must rise monotonically as the stop widens.
+    rates = [breakeven_win_rate(0.30, sl, 0.15) for sl in (0.3, 1.0, 3.0, 10.0, 30.0)]
+    _check(
+        all(b > a for a, b in zip(rates, rates[1:])),
+        "widening the stop should always raise the break-even win rate",
+    )
+
+    # sqrt-of-time scaling: quadrupling the horizon doubles sigma.
+    _check(
+        abs(sigma_at_horizon(1.0, 240) - 2 * sigma_at_horizon(1.0, 60)) < 1e-12,
+        "sigma must scale with the square root of time",
+    )
+    # ATR -> sigma conversion must invert the Brownian range identity.
+    _check(
+        abs(sigma_from_atr(1.5958) - 1.0) < 1e-3,
+        "sigma_from_atr does not invert E[range] = 1.5958 * sigma",
+    )
+
+    # The minimum viable horizon must be exactly where E|move| == cost.
+    sigma_1m, cost = 0.50, 0.17
+    t_star = minimum_viable_horizon(sigma_1m, cost)
+    _check(
+        abs(MEAN_ABS_FACTOR * sigma_at_horizon(sigma_1m, t_star) - cost) < 1e-9,
+        "minimum_viable_horizon is not the point where E|move| equals the cost",
+    )
+
+    # win_rate_for_edge must invert expectancy exactly.
+    for tp, sl, c, edge in ((0.30, 3.00, 0.15, 0.05), (1.0, 1.0, 0.21, 0.10)):
+        p = win_rate_for_edge(tp, sl, c, edge)
+        _check(
+            abs(expectancy(p, tp, sl, c) - edge) < 1e-12,
+            f"win_rate_for_edge({tp}, {sl}, {c}, {edge}) does not deliver that edge",
+        )
+    # A break-even bracket has exactly zero Sharpe; a wider stop at the same
+    # dollar edge must have a thinner one.
+    _check(
+        abs(bracket_sharpe(breakeven_win_rate(0.3, 3.0, 0.15), 0.3, 3.0, 0.15)) < 1e-12,
+        "a break-even bracket should have zero per-trade Sharpe",
+    )
+    tight = bracket_sharpe(win_rate_for_edge(0.3, 1.0, 0.15, 0.05), 0.3, 1.0, 0.15)
+    wide = bracket_sharpe(win_rate_for_edge(0.3, 10.0, 0.15, 0.05), 0.3, 10.0, 0.15)
+    _check(
+        tight > wide > 0,
+        "at equal dollar edge, a wider stop must give a thinner per-trade Sharpe",
+    )
+
+    # Power analysis: a smaller gap must always need a larger sample.
+    n_small = trades_to_distinguish(0.960, 0.955)
+    n_large = trades_to_distinguish(0.990, 0.955)
+    _check(n_small > n_large, "a narrower win-rate gap must require more trades")
+    _check(
+        math.isinf(trades_to_distinguish(0.95, 0.95)),
+        "an unmeasurable zero gap should require an infinite sample",
+    )
+
+
+def check_broker_presets() -> None:
+    """Preset arithmetic must reconcile with the published fee schedule."""
+    from .broker import EXNESS_RAW_SPREAD, EXNESS_ZERO, OZ_PER_LOT, PRESETS
+
+    # Exness quotes commission per lot PER SIDE, so a round turn is 2x.
+    _check(
+        abs(EXNESS_RAW_SPREAD.commission_per_oz_round_trip - 2 * 3.50 / OZ_PER_LOT) < 1e-12,
+        "Raw Spread commission is not 2 x $3.50/lot spread over 100 oz",
+    )
+    _check(
+        abs(EXNESS_ZERO.commission_per_oz_round_trip - 2 * 5.50 / OZ_PER_LOT) < 1e-12,
+        "Zero commission is not 2 x $5.50/lot spread over 100 oz",
+    )
+    for name, preset in PRESETS.items():
+        b = preset.breakdown()
+        _check(
+            abs(b["total"] - (b["spread"] + b["commission"] + b["slippage"])) < 1e-12,
+            f"{name}: components do not sum to the total",
+        )
+        _check(
+            abs(preset.cost_model().round_trip_cost_per_oz - b["total"]) < 1e-12,
+            f"{name}: cost_model() disagrees with the preset total",
+        )
+        _check(
+            abs(preset.round_trip_cost_per_lot - b["total"] * OZ_PER_LOT) < 1e-12,
+            f"{name}: per-lot cost is not per-oz x 100",
+        )
+
+
 def check_empty_and_degenerate_inputs() -> None:
     """The engine must survive data that produces no trades at all."""
     m1 = generate_synthetic_m1(n_bars=300, seed=13)  # too short to seed EMA200
@@ -339,6 +465,8 @@ CHECKS = (
     check_signal_inputs_are_backward_looking,
     check_engine_invariants,
     check_friction_is_the_only_difference,
+    check_frontier_maths,
+    check_broker_presets,
     check_empty_and_degenerate_inputs,
 )
 

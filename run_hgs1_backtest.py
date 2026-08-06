@@ -28,11 +28,16 @@ from typing import List, Optional
 import pandas as pd
 
 from hgs1 import (
+    PRESETS,
     BacktestConfig,
     CostModel,
     HGS1Backtester,
     StrategyConfig,
+    bracket_report,
+    comparison_table,
+    frontier_report,
     generate_synthetic_m1,
+    get_preset,
     load_m1_csv,
 )
 from hgs1.selftest import run_all
@@ -71,10 +76,34 @@ def build_parser() -> argparse.ArgumentParser:
 
     cost = p.add_argument_group("costs")
     cost.add_argument(
+        "--broker",
+        default=None,
+        choices=sorted(PRESETS),
+        help="broker cost preset; overrides --round-trip-cost",
+    )
+    cost.add_argument(
         "--round-trip-cost",
         type=float,
         default=0.35,
         help="all-in round-trip cost in $/oz (0.35 == 3.5 pips == $35/lot)",
+    )
+    cost.add_argument(
+        "--compare-brokers",
+        action="store_true",
+        help="re-run the same signals under every broker preset",
+    )
+
+    analysis = p.add_argument_group("horizon analysis")
+    analysis.add_argument(
+        "--frontier",
+        action="store_true",
+        help="print the holding-period viability frontier and exit",
+    )
+    analysis.add_argument(
+        "--frontier-atr",
+        type=float,
+        default=0.80,
+        help="assumed XAUUSD M1 ATR(14) in $/oz for the frontier analysis",
     )
 
     out = p.add_argument_group("output")
@@ -107,10 +136,40 @@ def build_config(args: argparse.Namespace) -> BacktestConfig:
     if args.shorts_only:
         overrides["allow_longs"] = False
 
-    return BacktestConfig(
-        strategy=replace(StrategyConfig(), **overrides),
-        costs=CostModel(round_trip_cost_per_oz=args.round_trip_cost),
+    costs = (
+        get_preset(args.broker).cost_model()
+        if args.broker
+        else CostModel(round_trip_cost_per_oz=args.round_trip_cost)
     )
+    return BacktestConfig(strategy=replace(StrategyConfig(), **overrides), costs=costs)
+
+
+def run_broker_comparison(m1: pd.DataFrame, base: BacktestConfig) -> pd.DataFrame:
+    """Run identical signals under every cost preset.
+
+    Costs never feed back into signal generation, so the trade *set* is
+    constant across rows and only the accounting changes. That makes this a
+    clean read on how much of the strategy's result is cost sensitivity.
+    """
+    rows: List[dict] = []
+    for name, preset in PRESETS.items():
+        cfg = BacktestConfig(strategy=base.strategy, costs=preset.cost_model())
+        m = HGS1Backtester(cfg).run(m1).metrics()
+        rows.append(
+            {
+                "preset": name,
+                "cost_$/oz": round(preset.round_trip_cost_per_oz, 3),
+                "cost_$/lot": round(preset.round_trip_cost_per_lot, 2),
+                "trades": m["total_trades"],
+                "win_rate_%": round(m["win_rate_pct"], 1),
+                "pf_net": round(m["profit_factor_net"], 3),
+                "net_pnl": round(m["net_pnl"], 0),
+                "friction": round(m["total_friction"], 0),
+                "max_dd_%": round(m["max_drawdown_pct"], 2),
+                "churn_%": round(m["churn_rate_pct"], 1),
+            }
+        )
+    return pd.DataFrame(rows)
 
 
 # --------------------------------------------------------------------------- #
@@ -179,6 +238,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("Running H_GS1 invariant checks ...\n")
         return 0 if run_all() else 1
 
+    if args.frontier:
+        preset = get_preset(args.broker) if args.broker else get_preset("exness-raw")
+        print("BROKER COST PRESETS (XAUUSD, per round trip)\n")
+        print(comparison_table())
+        print()
+        print(frontier_report(
+            atr_m1=args.frontier_atr,
+            cost_per_round_trip=preset.round_trip_cost_per_oz,
+            broker_name=f"{preset.name} — {preset.description}",
+        ))
+        print(bracket_report(preset.round_trip_cost_per_oz))
+        return 0
+
     if not args.skip_selftest:
         print("Running H_GS1 invariant checks ...\n")
         if not run_all():
@@ -204,6 +276,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         ]
         with pd.option_context("display.width", 200, "display.max_columns", 50):
             print(preview.to_string(index=False))
+
+    if args.compare_brokers:
+        print("\nSame signals, different cost assumptions:")
+        with pd.option_context("display.width", 200, "display.max_columns", 50):
+            print(run_broker_comparison(m1, config).to_string(index=False))
 
     if args.sweep:
         print("\nParameter sweep (trail width x time stop):")
