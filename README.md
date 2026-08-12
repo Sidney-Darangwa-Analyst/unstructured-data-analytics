@@ -50,6 +50,18 @@ and visual recognition pipelines.
 
 ---
 
+## Analyst Notes
+
+### [docs/BTMM/](docs/BTMM/) — "Beat the Market Maker": a complete guideline
+A source-critical write-up of the BTMM trading framework as a testable hypothesis set:
+8 core hypotheses graded against microstructure evidence, 12 hidden assumptions, the
+market-maker cycle and session clock, the indicator toolkit and 7 named setups, a 30-rule
+risk book, and a chapter that converts the whole framework into null hypotheses, pandas
+feature code and a walk-forward backtest protocol. Includes generated figures and a
+critique chapter separating what the literature supports from what it does not.
+
+---
+
 ## Technical Stack
 - Python (Pandas, Polars, NumPy, Scikit-Learn, spaCy)
 - LLM APIs: Gemini (Google), OpenAI-compatible
