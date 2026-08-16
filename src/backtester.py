@@ -276,17 +276,34 @@ def atr_wilder(df: pd.DataFrame, length: int) -> pd.Series:
     return true_range(df).ewm(alpha=1.0 / length, adjust=False).mean()
 
 
-def resample_m5(m1: pd.DataFrame) -> pd.DataFrame:
+def resample_ohlc(df: pd.DataFrame, rule: str) -> pd.DataFrame:
     """
-    Aggregate M1 -> M5 with strictly left-closed, left-labelled bins.
+    Aggregate to any coarser timeframe with strictly left-closed, left-labelled
+    bins.
 
-    A bar stamped 12:00 spans [12:00, 12:05) -- the 12:05 M1 bar belongs to the
-    *next* M5 bar, so no future information can bleed backwards.
+    A bar stamped 12:00 on a '5min' rule spans [12:00, 12:05) -- the 12:05 input
+    bar belongs to the *next* output bar, so no future information can bleed
+    backwards. Callers that join the result onto a finer clock must re-stamp to
+    the bin END (see `bin_end_stamp`), because that is the first instant the bar
+    is actually complete.
     """
-    out = m1.resample("5min", closed="left", label="left").agg(
-        {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
-    )
+    agg = {"open": "first", "high": "max", "low": "min", "close": "last"}
+    if "volume" in df.columns:
+        agg["volume"] = "sum"
+    out = df.resample(rule, closed="left", label="left").agg(agg)
     return out.dropna(subset=["open"])
+
+
+def bin_end_stamp(df: pd.DataFrame, rule: str) -> pd.DataFrame:
+    """Re-stamp a resampled frame from bin-start to bin-end (completion time)."""
+    out = df.copy()
+    out.index = out.index + pd.tseries.frequencies.to_offset(rule)
+    return out
+
+
+def resample_m5(m1: pd.DataFrame) -> pd.DataFrame:
+    """M1 -> M5, left-closed / left-labelled."""
+    return resample_ohlc(m1, "5min")
 
 
 def m5_regime_gates(m5: pd.DataFrame, cfg: Config) -> pd.DataFrame:
