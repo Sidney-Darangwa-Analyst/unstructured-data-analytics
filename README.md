@@ -13,32 +13,36 @@ topic modeling, and multi-model API integration.
 
 ## Key Notebooks
 
-### Exercise2.ipynb — Paragraph-Level Text Extraction Pipeline
-Extracts and analyzes paragraph-level text from 5,352 SEC regulatory 
-letters using Python and Polars. Processes structured metadata including 
-document headings, file identifiers, and paragraph text for downstream 
-NLP analysis. Directly replicable for policy document annotation pipelines.
+### SEC_Letters_LDA.ipynb — LDA on SEC Comment Letters
+Applies spaCy parsing and LDA topic modeling to 5,352 SEC regulatory 
+letters — including document-term vectorization, model evaluation, 
+and word-cloud topic inspection.
 
-### Exercise_4_Gemini_API_Calls.ipynb — LLM API Integration
-Implements Gemini API calls for text analysis tasks, demonstrating 
-prompt engineering, structured JSON output parsing, and result 
-formatting — applicable to multi-model benchmarking pipelines.
+### SEC_Letters_BERTopic.ipynb — BERTopic on SEC Comment Letters
+Trains and evaluates BERTopic models on SEC letters, using topic 
+probabilities as document associations and comparing multiple model 
+configurations.
 
-### Assignment_3.ipynb — LDA & BERTopic Topic Modeling
+### Gemini_LLM_API_Calls.ipynb — LLM API Integration
+Implements Gemini/LangChain API calls for text analysis tasks, 
+demonstrating prompt engineering, classification, structured output, 
+and result formatting.
+
+### TF_IDF_spaCy_NER.ipynb — TF-IDF, spaCy & Named Entity Recognition
+Covers TF-IDF document-term matrices, spaCy tokenization and POS 
+tagging, and NER on JPMorgan earnings call text — including country 
+mention analysis from the 2025 Q4 transcript.
+
+### LDA_BERTopic_Topic_Modeling.ipynb — LDA & BERTopic Topic Modeling
 Applies LDA and BERTopic to JPMorgan earnings call transcripts using 
 spaCy, CountVectorizer, and sklearn. Evaluates optimal topic counts 
 using coherence and perplexity metrics across Management Discussion, 
 Q&A, and Answer sections.
 
-### Assignment_2.ipynb — Text Classification & Sentiment Analysis
-Builds text classification and sentiment analysis pipelines using 
-Python NLP libraries — covering text representation, feature 
-extraction, and classification evaluation.
-
-### Assignment_4.ipynb — Recommender Systems & Social Network Analysis
-Implements content-based and collaborative filtering recommender 
-systems using cosine similarity, user-item matrix analysis, 
-and social network graph methods.
+### Recommenders_Social_Networks_Computer_Vision.ipynb — Recommenders, Networks & CV
+Implements content-based and collaborative filtering movie recommenders, 
+Marvel Universe social network metrics, and computer vision tasks 
+including a facial authentication workflow.
 
 ### 11_2_Social_Networks.ipynb — Social Network Analysis
 Graph-based network analysis using Python — node relationships, 
